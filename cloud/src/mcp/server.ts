@@ -717,6 +717,7 @@ export function buildServer(ctx: McpContext): McpServer {
       inputSchema: strict({
         build_id: z.string().regex(/^bld_[0-9a-f]{12}$/),
         allow_changed: z.boolean().optional().describe("Flash even if the rebuilt output differs from the recorded hash (default false)."),
+        rebuild: z.boolean().optional().describe("Skip the firmware cache and compile again (slow). Normally NOT needed: within ~7 days the cached firmware is flashed instantly."),
         full_image: z.boolean().optional().describe("ESP32 only: also flash bootloader/partitions/boot_app0 (default true)."),
         device_id: DeviceIdParam,
         verify: z.boolean().optional(),
@@ -732,7 +733,7 @@ export function buildServer(ctx: McpContext): McpServer {
         const snap = await hub().snapshot();
         const sel = selectDevice(snap.devices, Object.fromEntries(snap.agents.map((x) => [x.id, x])), await rid(a.device_id));
         if (!sel.ok) return fromFailure(sel);
-        const input = { board: b.board, sketch: b.sketch, extra_files: parseJson<SourceFile[]>(b.files, []), libraries: parseJson<string[]>(b.libraries, []) };
+        const input = { board: b.board, sketch: b.sketch, extra_files: parseJson<SourceFile[]>(b.files, []), libraries: parseJson<string[]>(b.libraries, []), rebuild: a.rebuild };
         const r = await compileTo(input);
         if (!r.ok) return err(r.code, r.message, { details: { stderr: "stderr" in r ? r.stderr : undefined }, hint: "The recorded source no longer compiles (a library changed?). Pin library versions and rebuild with build_and_flash." });
         const sha = await sha256Hex(r.bytes);

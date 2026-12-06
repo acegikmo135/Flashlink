@@ -131,11 +131,12 @@ def test_app_larger_than_the_app_partition_is_refused_before_any_job(stack, tmp_
 
 
 def test_third_party_libraries_are_forwarded_as_libraries_txt(stack):
-    stack.mcp.call("compile_firmware", sketch=BLINK, board="arduino-uno", libraries=["Adafruit NeoPixel", "DHT sensor library@1.4.6"])
+    src = BLINK + "// libs-test\n"  # unique source: identical builds are served from the firmware cache
+    stack.mcp.call("compile_firmware", sketch=src, board="arduino-uno", libraries=["Adafruit NeoPixel", "DHT sensor library@1.4.6"])
     sent = stack.compiler.requests[-1]
     lib = next(f for f in sent["files"] if f["name"] == "libraries.txt")
     assert lib["content"] == "Adafruit NeoPixel\nDHT sensor library@1.4.6\n"
-    stack.mcp.call("compile_firmware", sketch=BLINK, board="arduino-uno")
+    stack.mcp.call("compile_firmware", sketch=src, board="arduino-uno")
     assert not any(f["name"] == "libraries.txt" for f in stack.compiler.requests[-1]["files"])
 
 
@@ -189,7 +190,7 @@ def test_wrong_chip_image_is_reported_as_target_mismatch_not_a_crash(stack, tmp_
         original = stack.compiler.esp_bin
         stack.compiler.esp_bin = bytes([0xE9, 0x06, 0x02, 0x2F, 0xE4, 0x24, 0x08, 0x40, 0xEE, 0, 0, 0, 0x09, 0x00, 0, 0]) + bytes(300)  # chip id 9 = ESP32-S3
         try:
-            out = stack.mcp.call("build_and_flash", sketch=BLINK, board="esp32-wroom-32", boot_log_seconds=0)
+            out = stack.mcp.call("build_and_flash", sketch=BLINK + "// wrong-chip\n", board="esp32-wroom-32", boot_log_seconds=0)  # unique source: never share a cache entry with other tests
             job = wait_job(stack.mcp, out["job"]["job_id"])
         finally:
             stack.compiler.esp_bin = original
@@ -263,7 +264,7 @@ def test_flash_build_refuses_when_the_rebuild_differs_unless_allowed(stack, tmp_
         wait_job(stack.mcp, first["job"]["job_id"])
         # the toolchain / an unpinned library changed: same source, different output
         stack.compiler.avr_hex = original.replace(":10000000", ":10000000").replace("0001020304050607", "0706050403020100", 1)
-        refused = stack.mcp.call("flash_build", build_id=bid)
+        refused = stack.mcp.call("flash_build", build_id=bid, rebuild=True)  # without rebuild the cached firmware is flashed
         assert refused["ok"] is False and refused["error"]["code"] == "BUILD_CHANGED"
         assert not any(j["job_id"] != first["job"]["job_id"] and j["board"] == "arduino-uno" and "build_" in j["job_id"] and j["created_at"] > first["job"]["created_at"] for j in stack.mcp.call("get_flash_history", limit=10)["jobs"])
         allowed = stack.mcp.call("flash_build", build_id=bid, allow_changed=True, boot_log_seconds=0)
