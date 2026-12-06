@@ -227,3 +227,48 @@ describe("firmware cache", () => {
     expect(m.size).toBe(0);
   });
 });
+
+import { classifyEspImage, decodeBase64Image, fetchImage } from "../src/compile/binary";
+describe("flash_binary helpers", () => {
+  const hdr = (mode = 2, fs = 0x20, chip = 0) => {
+    const h = new Uint8Array(24);
+    h[0] = 0xe9; h[2] = mode; h[3] = fs; h[12] = chip & 255; h[13] = chip >> 8;
+    return h;
+  };
+  it("detects an app image and reads its flash params from the header", () => {
+    const img = new Uint8Array(4096); img.set(hdr());
+    const c = classifyEspImage(img);
+    expect(c.ok && c.layout).toBe("app");
+    expect(c.ok && c.esp).toEqual({ mode: "dio", frequency: "40m", flash_size: "4MB" });
+  });
+  it("detects a merged image (header at 0x1000) and keeps it at offset 0x1000", () => {
+    const img = new Uint8Array(0x3000).fill(0xff); img.set(hdr(), 0x1000);
+    const c = classifyEspImage(img);
+    expect(c.ok && c.layout).toBe("merged");
+    expect(classifyEspImage(img, "app").ok).toBe(false);
+  });
+  it("rejects junk, wrong chip and unknown header values", () => {
+    expect(classifyEspImage(new Uint8Array(5000).fill(1)).ok).toBe(false);
+    const s3 = new Uint8Array(4096); s3.set(hdr(2, 0x20, 9));
+    const r = classifyEspImage(s3);
+    expect(!r.ok && r.code).toBe("TARGET_MISMATCH");
+    const bad = new Uint8Array(4096); bad.set(hdr(9, 0x20));
+    expect(classifyEspImage(bad).ok).toBe(false);
+  });
+  it("decodes base64 tolerant of whitespace, url-safe and data: prefix, and refuses garbage", () => {
+    expect(Array.from(decodeBase64Image("data:application/octet-stream;base64,6Q\nAB")!)).toEqual([0xe9, 0x00, 0x01]);
+    expect(Array.from(decodeBase64Image("-_8")!)).toEqual([0xfb, 0xff]);
+    expect(decodeBase64Image("not base64!!")).toBeNull();
+    expect(decodeBase64Image("")).toBeNull();
+  });
+  it("only fetches public https URLs and enforces the size cap", async () => {
+    for (const u of ["http://example.com/a.bin", "https://127.0.0.1/a.bin", "https://localhost/a.bin", "https://user:pw@example.com/a.bin", "https://[::1]/a.bin", "ftp://x.y/a"]) {
+      const r = await fetchImage(u, 100, (() => { throw new Error("must not fetch"); }) as never);
+      expect(r.ok).toBe(false);
+    }
+    const body = (n: number) => new Response(new Uint8Array(n));
+    expect((await fetchImage("https://example.com/a.bin", 100, (async () => body(50)) as never)).ok).toBe(true);
+    const big = await fetchImage("https://example.com/a.bin", 100, (async () => body(500)) as never);
+    expect(!big.ok && big.code).toBe("IMAGE_TOO_LARGE");
+  });
+});

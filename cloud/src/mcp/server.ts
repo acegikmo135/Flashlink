@@ -8,8 +8,9 @@ import { ManifestInputSchema, validateManifest } from "../jobs/manifest";
 import { isTerminal, type AgentRecord, type DeviceRecord, type Job } from "../jobs/types";
 import { rateLimit } from "../lib/ratelimit";
 import { hubOf } from "../lib/hub";
+import { classifyEspImage, decodeBase64Image, fetchImage, MAX_IMAGE_BYTES } from "../compile/binary";
 import { cacheDelete, cacheGet, cacheKeyFor, cachePut } from "../compile/fwcache";
-import { COMPILE_BOARDS, compileSketch, estimateCompile, LIBRARY_NAME, type SourceFile } from "../compile/backend";
+import { COMPILE_BOARDS, compileSketch, estimateCompile, LIBRARY_NAME, normalizeIhex, type SourceFile } from "../compile/backend";
 import { ESP32_BOOT } from "../compile/esp32-boot";
 import { findBuild, markFlashed, parseJson, recordBuild, type BuildRow } from "../compile/builds";
 import { sha256Hex } from "../lib/crypto";
@@ -101,6 +102,7 @@ export function buildServer(ctx: McpContext): McpServer {
         "BOARD → FLASH TOOL (used by the desktop app): Arduino Uno/Nano/Mega and other AVR → avrdude (never esptool). ESP32/ESP32-S2/S3/C3/ESP8266 → esptool. STM32 → STM32CubeProgrammer/OpenOCD (ST-Link). CH32V003 → wlink (WCH-LinkE). Read `family`, `chip` and `missing` from list_devices/get_device_info. Users can name their boards (`name` in list_devices; rename_device sets it): always refer to a board by that name, and accept it anywhere device_id is expected; a missing tool is reported per device with its name, and the user can install it from the Tools page of the desktop app.\n" +
         "NO CODE SANDBOX? Use build_and_flash: send the Arduino sketch source and board id; the cloud compiles it (third-party libraries via `libraries`) and streams it to the PC in one call. ESP32 builds are flashed as a complete image (bootloader + partitions + app), so even a blank chip boots. compile_firmware only compiles. Every build is recorded in a metadata-only history: list_builds shows it and flash_build re-flashes an earlier build_id; delete_build removes one.\n" +
         "BIG LIBRARIES ARE SLOW: call estimate_compile_time (board, libraries) before build_and_flash/compile_firmware when the sketch uses NimBLE, LVGL, async web servers, TFT_eSPI or camera libraries (NimBLE on ESP32 ≈ 2 min). If it says slow, tell the user the approximate time, make ONE build call (limit 2 min, or 3 min for slow builds), never retry in a loop or build in parallel, and read build_time in the result (estimated vs actual). Pin library versions (e.g. NimBLE-Arduino@1.3.7).\n" +
+        "ALREADY HAVE A FIRMWARE FILE (.bin/.hex, a release asset, a user upload)? Use flash_binary — never build_and_flash for that, and do not compile. Send it as url (https link, downloaded by the server), intel_hex (AVR) or data_base64 (small files). ESP32 app images go to 0x10000, merged/full images to 0x0 (layout=auto detects it); set full_image=true only for a blank chip.\n" +
         "RE-FLASHING IS CHEAP: identical sketch + board + libraries (also flash_build) is served from a per-account firmware cache for ~7 days, so retries and re-flashes skip the compile; build_time.cached says so. Use rebuild=true only when you really need a fresh compile (e.g. an unpinned library changed). The PC also keeps its last 5 flashed versions and skips the download when it already has the file.\n" +
         "Workflow with your own toolchain: list_devices → (identify_mcu) → build firmware → flash_firmware (with a manifest) → upload files with the returned curl commands → get_flash_job(wait_seconds) until is_terminal → capture_boot_log/read_serial. " +
         "Only treat firmware as flashed when get_flash_job reports status 'completed' with flash_confirmed=true. Every failure carries a specific error.code.",
@@ -456,14 +458,14 @@ export function buildServer(ctx: McpContext): McpServer {
     }
   };
   const cacheInfo = (rec: Rec) => ({ build_id: rec.id || null, seen_before: !!rec.previous, previous_builds: rec.previous?.build_count ?? 0, output_changed_since_last_build: rec.output_changed });
-  const flashCompiled = async (a: { board: string; full_image?: boolean; verify?: boolean; boot_log_seconds?: number }, r: Compiled, device: DeviceRecord, rec: Rec): Promise<ToolResult> => {
+  const flashCompiled = async (a: { board: string; full_image?: boolean; merged?: boolean; verify?: boolean; boot_log_seconds?: number }, r: Compiled, device: DeviceRecord, rec: Rec): Promise<ToolResult> => {
     const sel = { device };
     const sha = rec.sha;
     // 3) manifest (everything comes from the build itself — nothing guessed)
     const jobId = `build_${sha.slice(0, 10)}_${Date.now().toString(36)}`;
     const board = COMPILE_BOARDS[a.board];
-    const full = board.kind === "esp32" && (a.full_image ?? true);
-    if (board.kind === "esp32" && r.bytes.length > ESP32_BOOT.app_max_bytes) {
+    const full = board.kind === "esp32" && !a.merged && (a.full_image ?? true);
+    if (board.kind === "esp32" && !a.merged && r.bytes.length > ESP32_BOOT.app_max_bytes) {
       return err("MANIFEST_INVALID", `The compiled app is ${r.bytes.length} bytes but the default partition table has room for ${ESP32_BOOT.app_max_bytes} (1.25 MB).`, { hint: "Reduce the sketch size (fewer/lighter libraries, no verbose logging)." });
     }
     // payloads in flash order; the app is always last
@@ -471,7 +473,7 @@ export function buildServer(ctx: McpContext): McpServer {
     if (board.kind === "avr") payloads.push({ filename: "sketch.hex", address: "0x0", bytes: r.bytes, sha256: sha });
     else {
       if (full) for (const [name, c] of [["bootloader.bin", ESP32_BOOT.bootloader], ["partitions.bin", ESP32_BOOT.partitions], ["boot_app0.bin", ESP32_BOOT.boot_app0]] as const) payloads.push({ filename: name, address: "0x" + c.address.toString(16), bytes: c.data, sha256: c.sha256 });
-      payloads.push({ filename: "firmware.bin", address: "0x10000", bytes: r.bytes, sha256: sha });
+      payloads.push(a.merged ? { filename: "merged.bin", address: "0x0", bytes: r.bytes, sha256: sha } : { filename: "firmware.bin", address: "0x10000", bytes: r.bytes, sha256: sha });
     }
     const files = payloads.map((f) => ({ address: f.address, filename: f.filename, size: f.bytes.length, sha256: f.sha256, ...(f.filename.endsWith(".hex") ? { format: "ihex" } : {}) }));
     const manifest =
@@ -578,6 +580,72 @@ export function buildServer(ctx: McpContext): McpServer {
         if (!r.ok) return err(r.code, r.message, { details: { stderr: "stderr" in r ? r.stderr : undefined, stdout: "stdout" in r ? r.stdout : undefined }, hint: r.code === "COMPILE_FAILED" ? "Fix the compiler errors and call build_and_flash again." : "Retry shortly." });
         const rec = await recordFor(ra, r);
         return flashCompiled(ra, r, sel.device, rec);
+      }),
+  );
+
+  // ------------------------------------------------------- flash a ready-made binary (no compile)
+  server.registerTool(
+    "flash_binary",
+    {
+      title: "Flash a ready-made firmware file (no compile)",
+      description:
+        "Flash a firmware file you ALREADY have — do NOT use build_and_flash/compile_firmware for that. Give exactly one source: `url` (https link to the .bin/.hex, e.g. a GitHub release asset; the server downloads it, max 4 MB), `intel_hex` (the text of an Intel HEX file, AVR boards), or `data_base64` (base64 of the file; max ~1.5 MB, fine for small images). ESP32: an APPLICATION image (starts with 0xE9, goes to 0x10000) or a MERGED/full image (bootloader at 0x1000 inside the file, goes to 0x0 as-is) — layout='auto' detects which; the flash mode/size/frequency come from the image header, never guessed. For an app image, full_image=true also writes the standard Arduino-ESP32 bootloader + default partition table (use it for a blank/never-flashed chip); default false keeps the chip's current bootloader/partitions (use that when your firmware has a custom partition table). AVR boards need an Intel HEX file. The file is checked (header, size, chip type) before anything is sent, then streamed to the PC like build_and_flash (nothing is cached). Returns immediately with the job; poll get_flash_job until is_terminal and require status 'completed' with flash_confirmed=true.",
+      inputSchema: strict({
+        board: BoardEnum.optional().describe("Board id. Optional: omit to use the board the desktop app detected for the connected device."),
+        url: z.string().url().max(2000).optional().describe("https link to the firmware file."),
+        intel_hex: z.string().min(10).max(400_000).optional().describe("Contents of an Intel HEX (.hex) file (AVR)."),
+        data_base64: z.string().min(8).max(2_100_000).optional().describe("Base64 of the firmware file."),
+        layout: z.enum(["auto", "app", "merged"]).optional().describe("ESP32 only. auto (default): detect app vs merged image."),
+        full_image: z.boolean().optional().describe("ESP32 app image only: also write bootloader + default partition table + boot_app0 (default false)."),
+        device_id: DeviceIdParam,
+        verify: z.boolean().optional(),
+        boot_log_seconds: z.number().min(0).max(30).optional(),
+      }),
+      outputSchema: { ok: z.boolean(), build: z.record(z.any()), job: z.record(z.any()), note: z.string() },
+      annotations: { title: "Flash a ready-made firmware file", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    },
+    (a) =>
+      guard(async () => {
+        const given = [a.url, a.intel_hex, a.data_base64].filter((v) => v !== undefined).length;
+        if (given !== 1) return err("BAD_REQUEST", "Provide exactly one of url, intel_hex or data_base64.");
+        // 1) device + board first, so nothing is downloaded for no reason
+        const snap = await hub().snapshot();
+        const sel = selectDevice(snap.devices, Object.fromEntries(snap.agents.map((x) => [x.id, x])), await rid(a.device_id));
+        if (!sel.ok) return fromFailure(sel);
+        const detected = sel.device.board && sel.device.board in COMPILE_BOARDS ? sel.device.board : sel.device.family?.startsWith("esp32") && !sel.device.family.match(/s2|s3|c3/) ? "esp32-generic" : null;
+        const boardId = a.board ?? detected;
+        if (!boardId) return err("BOARD_UNKNOWN", "The board of the connected device is not known yet.", { hint: "Call identify_mcu, then call flash_binary again — or pass `board`." });
+        const kind = COMPILE_BOARDS[boardId].kind;
+        // 2) get the bytes
+        let bytes: Uint8Array;
+        if (a.url !== undefined) {
+          const f = await fetchImage(a.url);
+          if (!f.ok) return err(f.code, f.message);
+          bytes = f.bytes;
+        } else if (a.intel_hex !== undefined) bytes = new TextEncoder().encode(a.intel_hex);
+        else {
+          const d = decodeBase64Image(a.data_base64!);
+          if (!d) return err("BAD_IMAGE", "data_base64 is not valid base64.");
+          bytes = d;
+        }
+        if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return err("BAD_IMAGE", `The file is ${bytes.length} bytes; accepted: 1..${MAX_IMAGE_BYTES}.`);
+        const time = { estimated_seconds: 0, took_seconds: 0, timeout_seconds: 0, basis: "ready-made binary: nothing was compiled" };
+        const stats = { program_bytes: bytes.length, program_percent: null, program_max: null, ram_bytes: null };
+        let compiled: Compiled;
+        let merged = false;
+        if (kind === "avr") {
+          const text = normalizeIhex(new TextDecoder().decode(bytes));
+          if (!text) return err("BAD_IMAGE", `${boardId} needs an Intel HEX file (.hex, ending with the :00000001FF record); a raw .bin cannot be flashed to an AVR here.`, { hint: "Send the .hex (intel_hex or url) instead." });
+          compiled = { ok: true, time, kind: "ihex", bytes: new TextEncoder().encode(text), text, stats, stdout: "" };
+        } else {
+          const c = classifyEspImage(bytes, a.layout ?? "auto");
+          if (!c.ok) return err(c.code, c.message);
+          merged = c.layout === "merged";
+          compiled = { ok: true, time, kind: "bin", bytes, text: null, stats, stdout: "", esp: c.esp };
+        }
+        const sha = await sha256Hex(compiled.bytes);
+        const r = await flashCompiled({ board: boardId, full_image: a.full_image ?? false, merged, verify: a.verify, boot_log_seconds: a.boot_log_seconds }, compiled, sel.device, { id: "", previous: null, output_changed: false, sha });
+        return r;
       }),
   );
 

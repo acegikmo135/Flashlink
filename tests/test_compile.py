@@ -289,3 +289,63 @@ def test_history_keeps_only_the_latest_40_builds(stack):
     ids = [stack.mcp.call("compile_firmware", sketch=f"{BLINK}// prune {i}\n", board="arduino-uno")["build_id"] for i in range(43)]
     kept = {b["build_id"] for b in stack.mcp.call("list_builds", limit=40)["builds"]}
     assert len(kept) == 40 and ids[-1] in kept and ids[0] not in kept
+
+
+# ---------------------------------------------------------------- flash_binary: a firmware file the caller already has
+def test_flash_binary_intel_hex_to_avr_without_any_compile(stack, tmp_path):
+    import time
+
+    r = AgentRunner(stack, tmp_path / "bin-avr", "avr").start()
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline and stack.mcp.call("list_devices")["situation"] != "single_device":
+            time.sleep(0.3)
+        n = len(stack.compiler.requests)
+        hex_text = stack.compiler.avr_hex.replace("\r\n", "\n")
+        out = stack.mcp.call("flash_binary", intel_hex=hex_text, board="arduino-uno", boot_log_seconds=0)
+        assert out["ok"], out
+        assert len(stack.compiler.requests) == n  # nothing was sent to the build service
+        job = wait_job(stack.mcp, out["job"]["job_id"])
+        assert job["status"] == "completed" and job["flash_confirmed"] is True, job
+        assert job["result"]["files"][0]["sha256"] == hashlib.sha256(hex_text.encode()).hexdigest()
+        # a raw .bin cannot go to an AVR
+        bad = stack.mcp.call("flash_binary", data_base64="AAECAwQFBgcICQ==", board="arduino-uno")
+        assert not bad["ok"] and bad["error"]["code"] == "BAD_IMAGE"
+    finally:
+        r.stop()
+
+
+def test_flash_binary_esp32_app_image_and_merged_image(stack, tmp_path):
+    import base64
+
+    r = esp_runner(stack, tmp_path, "bin-esp")
+    try:
+        app = stack.compiler.esp_bin
+        out = stack.mcp.call("flash_binary", data_base64=base64.b64encode(app).decode(), board="esp32-wroom-32", boot_log_seconds=0)
+        assert out["ok"], out
+        assert out["build"]["full_image"] is False  # app-only by default: the chip's bootloader/partitions stay
+        job = wait_job(stack.mcp, out["job"]["job_id"])
+        assert job["status"] == "completed" and [(f["filename"], f["address"]) for f in job["result"]["files"]] == [("firmware.bin", "0x10000")], job
+        # full_image=true adds the standard bootloader + partitions
+        out = stack.mcp.call("flash_binary", data_base64=base64.b64encode(app).decode(), board="esp32-wroom-32", full_image=True, boot_log_seconds=0)
+        assert [f["filename"] for f in out["build"]["files"]] == ["bootloader.bin", "partitions.bin", "boot_app0.bin", "firmware.bin"]
+        wait_job(stack.mcp, out["job"]["job_id"])
+        # a merged image (bootloader header at 0x1000) is flashed as-is at 0x0
+        merged = b"\xff" * 0x1000 + app
+        out = stack.mcp.call("flash_binary", data_base64=base64.b64encode(merged).decode(), board="esp32-wroom-32", boot_log_seconds=0)
+        assert out["ok"], out
+        assert [(f["filename"], f["address"]) for f in out["build"]["files"]] == [("merged.bin", "0x0")]
+        job = wait_job(stack.mcp, out["job"]["job_id"])
+        assert job["status"] == "completed" and job["result"]["files"][0]["sha256"] == hashlib.sha256(merged).hexdigest(), job
+        # junk is refused before any job exists
+        bad = stack.mcp.call("flash_binary", data_base64=base64.b64encode(b"\x01" * 6000).decode(), board="esp32-wroom-32")
+        assert not bad["ok"] and bad["error"]["code"] == "BAD_IMAGE"
+    finally:
+        r.stop()
+
+
+def test_flash_binary_needs_exactly_one_source_and_refuses_private_urls(stack):
+    none = stack.mcp.call("flash_binary", board="esp32-wroom-32")
+    assert not none["ok"] and none["error"]["code"] == "BAD_REQUEST"
+    two = stack.mcp.call("flash_binary", board="esp32-wroom-32", url="https://example.com/a.bin", data_base64="AAECAwQFBgcICQ==")
+    assert not two["ok"] and two["error"]["code"] == "BAD_REQUEST"
