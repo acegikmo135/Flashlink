@@ -34,9 +34,10 @@ when the desktop app already auto-detected it (`identify_mcu` tries 115200 → 5
 5. The tools cannot run commands or touch files on the PC. Don't try; there is no such tool.
 
 ## Already have a firmware file? — `flash_binary`
-If you or the user already have the compiled file (a `.bin`/`.hex`, a release asset, an upload), do NOT compile and do NOT use `build_and_flash`. Call **`flash_binary`** with exactly one of: `url` (an https link to the file; the server downloads it, max 4 MB), `intel_hex` (text of a `.hex`, AVR boards) or `data_base64` (base64 of a small file, max ~1.5 MB).
+If you or the user already have the compiled file (a `.bin`/`.hex`, a release asset, an upload), do NOT compile and do NOT use `build_and_flash`. Call **`flash_binary`** with exactly one of: `upload_id` (the file is on YOUR computer — see below), `url` (an https link to the file; the server downloads it, max 4 MB), `intel_hex` (text of a `.hex`, AVR boards) or `data_base64` (base64 of a small file, max ~1.5 MB).
 - ESP32: an **app image** (starts with `0xE9`) is written at `0x10000`; a **merged/full image** (bootloader header at offset `0x1000`) is written at `0x0` as-is. `layout: "auto"` (default) detects which. Flash mode/size/frequency are read from the image header, never guessed. For an app image `full_image: true` also writes the standard bootloader + default partition table (use it for a blank/never-flashed chip); the default `false` keeps the chip's bootloader/partitions (right for custom partition tables).
 - AVR boards need Intel HEX; a raw `.bin` is refused (`BAD_IMAGE`). Wrong-chip images are refused as `TARGET_MISMATCH` before anything is sent.
+- **The file is on your own computer (you compiled it locally)?** No link or base64 needed: call `flash_binary` with `upload: true` → it returns a one-time `curl` command (valid 10 min). Run it on the machine that has the file (replace the path; on Windows use `curl.exe`), e.g. `curl -sS -T build/firmware.bin "<upload_url>"`. The JSON reply confirms size + sha256. Then call `flash_binary` with the returned `upload_id` (plus `board`/`device_id`). Max 4 MB; the URL is a credential — don't log or share it.
 - Then poll `get_flash_job` exactly as for `build_and_flash`. Nothing is compiled or cached.
 
 ## No code sandbox? (plain chat) — use the cloud compiler

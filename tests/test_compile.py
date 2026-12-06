@@ -349,3 +349,52 @@ def test_flash_binary_needs_exactly_one_source_and_refuses_private_urls(stack):
     assert not none["ok"] and none["error"]["code"] == "BAD_REQUEST"
     two = stack.mcp.call("flash_binary", board="esp32-wroom-32", url="https://example.com/a.bin", data_base64="AAECAwQFBgcICQ==")
     assert not two["ok"] and two["error"]["code"] == "BAD_REQUEST"
+
+
+def test_flash_binary_from_a_local_file_via_curl_upload(stack, tmp_path):
+    """The AI has the .bin on ITS computer: upload=true -> curl -T file -> flash_binary(upload_id)."""
+    import base64
+    import re
+    import subprocess
+
+    r = esp_runner(stack, tmp_path, "bin-up")
+    try:
+        app = stack.compiler.esp_bin
+        step1 = stack.mcp.call("flash_binary", upload=True)
+        assert step1["ok"] and step1["curl"].startswith("curl ") and step1["upload_url"].startswith("http")
+        # the AI substitutes its own local path and runs curl
+        f = tmp_path / "firmware.bin"
+        f.write_bytes(app)
+        url = re.search(r'"(http[^"]+)"', step1["curl"]).group(1)
+        resp = subprocess.run(["curl", "-sS", "-T", str(f), url], capture_output=True, text=True, timeout=30)
+        up = json.loads(resp.stdout)
+        assert up["ok"] and up["upload_id"] == step1["upload_id"] and up["size_bytes"] == len(app)
+        assert up["sha256"] == hashlib.sha256(app).hexdigest()
+        out = stack.mcp.call("flash_binary", upload_id=up["upload_id"], board="esp32-wroom-32", boot_log_seconds=0)
+        assert out["ok"], out
+        job = wait_job(stack.mcp, out["job"]["job_id"])
+        assert job["status"] == "completed" and job["flash_confirmed"] is True, job
+        assert job["result"]["files"][-1]["sha256"] == hashlib.sha256(app).hexdigest()
+        # the staged copy is removed after flashing; an unknown id is a clear error
+        gone = stack.mcp.call("flash_binary", upload_id=up["upload_id"], board="esp32-wroom-32")
+        assert not gone["ok"] and gone["error"]["code"] == "UPLOAD_NOT_FOUND"
+        # a bad / tampered link is refused
+        bad = subprocess.run(["curl", "-sS", "-T", str(f), url[:-3] + "AAA"], capture_output=True, text=True, timeout=30)
+        assert json.loads(bad.stdout)["error"]["code"] == "UNAUTHORIZED"
+        # upload=true cannot be mixed with another source
+        mix = stack.mcp.call("flash_binary", upload=True, url="https://example.com/a.bin")
+        assert not mix["ok"] and mix["error"]["code"] == "BAD_REQUEST"
+    finally:
+        r.stop()
+
+
+def test_identical_build_is_served_from_the_firmware_cache(stack, tmp_path):
+    src = BLINK + "// cache-test\n"
+    a = stack.mcp.call("compile_firmware", sketch=src, board="arduino-uno")
+    n = len(stack.compiler.requests)
+    b = stack.mcp.call("compile_firmware", sketch=src, board="arduino-uno")
+    assert a["ok"] and b["ok"] and a["sha256"] == b["sha256"]
+    assert len(stack.compiler.requests) == n  # second one never reached the build service
+    assert b["build_time"]["cached"] is True and a["build_time"].get("cached") is not True
+    c = stack.mcp.call("compile_firmware", sketch=src, board="arduino-uno", rebuild=True)
+    assert c["ok"] and len(stack.compiler.requests) == n + 1  # rebuild=true forces a fresh compile

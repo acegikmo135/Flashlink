@@ -72,3 +72,27 @@ export async function cacheDelete(env: Env, userId: string, key: string): Promis
     /* nothing cached */
   }
 }
+
+/**
+ * Short-lived staging area for flash_binary uploads (the caller PUTs a local file with curl, then references it by id).
+ * Needs the same KV namespace as the firmware cache; entries vanish after STAGE_TTL_S and are removed once flashed.
+ */
+export const STAGE_TTL_S = 600;
+export const stageAvailable = (env: Env): boolean => !!env.FIRMWARE_CACHE;
+const stageKey = (userId: string, id: string) => `up:${userId}:${id}`;
+
+export async function stagePut(env: Env, userId: string, id: string, bytes: Uint8Array): Promise<void> {
+  await env.FIRMWARE_CACHE!.put(stageKey(userId, id), bytes, { expirationTtl: STAGE_TTL_S });
+}
+export async function stageGet(env: Env, userId: string, id: string): Promise<Uint8Array | null> {
+  if (!env.FIRMWARE_CACHE) return null;
+  const v = await env.FIRMWARE_CACHE.get(stageKey(userId, id), "arrayBuffer");
+  return v ? new Uint8Array(v) : null;
+}
+export async function stageDelete(env: Env, userId: string, id: string): Promise<void> {
+  try {
+    await env.FIRMWARE_CACHE?.delete(stageKey(userId, id));
+  } catch {
+    /* already gone */
+  }
+}

@@ -75,7 +75,7 @@ child processes only while flashing. Measured numbers are in the README.
 
 ## Flashing a ready-made file (`flash_binary`)
 
-When the caller already has a firmware file, `flash_binary` (cloud/src/compile/binary.ts) takes it as an https `url` (public hosts only, ≤ 4 MB, streamed with a hard cap), Intel HEX text, or base64. ESP32 images are classified from their header: an app image (`0xE9` at offset 0 → `0x10000`, optionally with the standard bootloader/partitions) or a merged image (`0xE9` at `0x1000` → `0x0`); flash mode/size/frequency come from that header and the chip id must be the classic ESP32. AVR needs Intel HEX. The Worker then builds the same manifest and relay upload as `build_and_flash`; nothing is compiled or cached.
+When the caller already has a firmware file, `flash_binary` (cloud/src/compile/binary.ts) takes it as an https `url` (public hosts only, ≤ 4 MB, streamed with a hard cap), Intel HEX text, or base64. ESP32 images are classified from their header: an app image (`0xE9` at offset 0 → `0x10000`, optionally with the standard bootloader/partitions) or a merged image (`0xE9` at `0x1000` → `0x0`); flash mode/size/frequency come from that header and the chip id must be the classic ESP32. AVR needs Intel HEX. A file that exists only on the caller's own computer is uploaded with `curl -T` to a one-time signed link (`/api/stage/<token>`, 10 min, ≤ 4 MB, staged in KV and deleted after flashing); `flash_binary(upload=true)` hands out the link and `flash_binary(upload_id)` flashes it. The Worker then builds the same manifest and relay upload as `build_and_flash`; nothing is compiled or cached.
 
 ## Cloud compilation (chats without a code sandbox)
 

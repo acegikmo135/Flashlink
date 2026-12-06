@@ -123,4 +123,5 @@ npx wrangler kv namespace create FIRMWARE_CACHE        # copy the id into wrangl
 
 * Kept for `FIRMWARE_CACHE_DAYS` days (default 7; `0` turns the cache off). No binding = no cache; nothing else changes.
 * Key = hash of board + sketch + extra files + pinned libraries, scoped to the account. Results report `build_time.cached`; `rebuild: true` forces a fresh compile; `delete_build` removes the cached firmware.
+* The same KV namespace also stages `flash_binary` uploads from the AI's own computer (10 minutes, deleted after flashing); without it that one path is unavailable and `url` / `intel_hex` / `data_base64` still work.
 * The desktop app additionally keeps the **last 5 flashed firmware versions** on the PC (`%APPDATA%\MCU Bridge\firmware`, setting `keep_firmware`, `0` = none) and skips the download when it already has a file (each file is re-hashed first).

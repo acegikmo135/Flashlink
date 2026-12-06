@@ -9,11 +9,11 @@ import { isTerminal, type AgentRecord, type DeviceRecord, type Job } from "../jo
 import { rateLimit } from "../lib/ratelimit";
 import { hubOf } from "../lib/hub";
 import { classifyEspImage, decodeBase64Image, fetchImage, MAX_IMAGE_BYTES } from "../compile/binary";
-import { cacheDelete, cacheGet, cacheKeyFor, cachePut } from "../compile/fwcache";
+import { cacheDelete, cacheGet, cacheKeyFor, cachePut, stageAvailable, stageDelete, stageGet, STAGE_TTL_S } from "../compile/fwcache";
 import { COMPILE_BOARDS, compileSketch, estimateCompile, LIBRARY_NAME, normalizeIhex, type SourceFile } from "../compile/backend";
 import { ESP32_BOOT } from "../compile/esp32-boot";
 import { findBuild, markFlashed, parseJson, recordBuild, type BuildRow } from "../compile/builds";
-import { sha256Hex } from "../lib/crypto";
+import { randomToken, sha256Hex, signToken } from "../lib/crypto";
 import { iso, publicAgent, publicDevice } from "../devices/public";
 import { DEVICE_NAME, loadNames, resolveDeviceRef, setDeviceName } from "../devices/names";
 
@@ -102,7 +102,7 @@ export function buildServer(ctx: McpContext): McpServer {
         "BOARD → FLASH TOOL (used by the desktop app): Arduino Uno/Nano/Mega and other AVR → avrdude (never esptool). ESP32/ESP32-S2/S3/C3/ESP8266 → esptool. STM32 → STM32CubeProgrammer/OpenOCD (ST-Link). CH32V003 → wlink (WCH-LinkE). Read `family`, `chip` and `missing` from list_devices/get_device_info. Users can name their boards (`name` in list_devices; rename_device sets it): always refer to a board by that name, and accept it anywhere device_id is expected; a missing tool is reported per device with its name, and the user can install it from the Tools page of the desktop app.\n" +
         "NO CODE SANDBOX? Use build_and_flash: send the Arduino sketch source and board id; the cloud compiles it (third-party libraries via `libraries`) and streams it to the PC in one call. ESP32 builds are flashed as a complete image (bootloader + partitions + app), so even a blank chip boots. compile_firmware only compiles. Every build is recorded in a metadata-only history: list_builds shows it and flash_build re-flashes an earlier build_id; delete_build removes one.\n" +
         "BIG LIBRARIES ARE SLOW: call estimate_compile_time (board, libraries) before build_and_flash/compile_firmware when the sketch uses NimBLE, LVGL, async web servers, TFT_eSPI or camera libraries (NimBLE on ESP32 ≈ 2 min). If it says slow, tell the user the approximate time, make ONE build call (limit 2 min, or 3 min for slow builds), never retry in a loop or build in parallel, and read build_time in the result (estimated vs actual). Pin library versions (e.g. NimBLE-Arduino@1.3.7).\n" +
-        "ALREADY HAVE A FIRMWARE FILE (.bin/.hex, a release asset, a user upload)? Use flash_binary — never build_and_flash for that, and do not compile. Send it as url (https link, downloaded by the server), intel_hex (AVR) or data_base64 (small files). ESP32 app images go to 0x10000, merged/full images to 0x0 (layout=auto detects it); set full_image=true only for a blank chip.\n" +
+        "ALREADY HAVE A FIRMWARE FILE (.bin/.hex, a release asset, a user upload, or compiled on your own computer)? Use flash_binary — never build_and_flash for that, and do not compile. File on your computer: flash_binary(upload=true) returns a curl command to upload it, then flash_binary(upload_id). Otherwise send it as url (https link, downloaded by the server), intel_hex (AVR) or data_base64 (small files). ESP32 app images go to 0x10000, merged/full images to 0x0 (layout=auto detects it); set full_image=true only for a blank chip.\n" +
         "RE-FLASHING IS CHEAP: identical sketch + board + libraries (also flash_build) is served from a per-account firmware cache for ~7 days, so retries and re-flashes skip the compile; build_time.cached says so. Use rebuild=true only when you really need a fresh compile (e.g. an unpinned library changed). The PC also keeps its last 5 flashed versions and skips the download when it already has the file.\n" +
         "Workflow with your own toolchain: list_devices → (identify_mcu) → build firmware → flash_firmware (with a manifest) → upload files with the returned curl commands → get_flash_job(wait_seconds) until is_terminal → capture_boot_log/read_serial. " +
         "Only treat firmware as flashed when get_flash_job reports status 'completed' with flash_confirmed=true. Every failure carries a specific error.code.",
@@ -589,9 +589,11 @@ export function buildServer(ctx: McpContext): McpServer {
     {
       title: "Flash a ready-made firmware file (no compile)",
       description:
-        "Flash a firmware file you ALREADY have — do NOT use build_and_flash/compile_firmware for that. Give exactly one source: `url` (https link to the .bin/.hex, e.g. a GitHub release asset; the server downloads it, max 4 MB), `intel_hex` (the text of an Intel HEX file, AVR boards), or `data_base64` (base64 of the file; max ~1.5 MB, fine for small images). ESP32: an APPLICATION image (starts with 0xE9, goes to 0x10000) or a MERGED/full image (bootloader at 0x1000 inside the file, goes to 0x0 as-is) — layout='auto' detects which; the flash mode/size/frequency come from the image header, never guessed. For an app image, full_image=true also writes the standard Arduino-ESP32 bootloader + default partition table (use it for a blank/never-flashed chip); default false keeps the chip's current bootloader/partitions (use that when your firmware has a custom partition table). AVR boards need an Intel HEX file. The file is checked (header, size, chip type) before anything is sent, then streamed to the PC like build_and_flash (nothing is cached). Returns immediately with the job; poll get_flash_job until is_terminal and require status 'completed' with flash_confirmed=true.",
+        "Flash a firmware file you ALREADY have — do NOT use build_and_flash/compile_firmware for that. Give exactly one source: `upload_id` (the file is on YOUR computer: first call this tool with upload=true to get a one-time curl command, run it to upload the local file, then call again with the returned upload_id — no link or base64 needed), `url` (https link to the .bin/.hex, e.g. a GitHub release asset; the server downloads it, max 4 MB), `intel_hex` (the text of an Intel HEX file, AVR boards), or `data_base64` (base64 of the file; max ~1.5 MB, fine for small images). ESP32: an APPLICATION image (starts with 0xE9, goes to 0x10000) or a MERGED/full image (bootloader at 0x1000 inside the file, goes to 0x0 as-is) — layout='auto' detects which; the flash mode/size/frequency come from the image header, never guessed. For an app image, full_image=true also writes the standard Arduino-ESP32 bootloader + default partition table (use it for a blank/never-flashed chip); default false keeps the chip's current bootloader/partitions (use that when your firmware has a custom partition table). AVR boards need an Intel HEX file. The file is checked (header, size, chip type) before anything is sent, then streamed to the PC like build_and_flash (nothing is cached). Returns immediately with the job; poll get_flash_job until is_terminal and require status 'completed' with flash_confirmed=true.",
       inputSchema: strict({
         board: BoardEnum.optional().describe("Board id. Optional: omit to use the board the desktop app detected for the connected device."),
+        upload: z.boolean().optional().describe("Set true (with no other source) when the firmware file is on your own computer: returns a one-time upload URL and a ready curl command (valid 10 minutes). Needs a shell with curl on the machine that has the file."),
+        upload_id: z.string().regex(/^[A-Za-z0-9_-]{16,40}$/).optional().describe("The upload_id returned after you uploaded the file with the curl command from upload=true."),
         url: z.string().url().max(2000).optional().describe("https link to the firmware file."),
         intel_hex: z.string().min(10).max(400_000).optional().describe("Contents of an Intel HEX (.hex) file (AVR)."),
         data_base64: z.string().min(8).max(2_100_000).optional().describe("Base64 of the firmware file."),
@@ -601,13 +603,28 @@ export function buildServer(ctx: McpContext): McpServer {
         verify: z.boolean().optional(),
         boot_log_seconds: z.number().min(0).max(30).optional(),
       }),
-      outputSchema: { ok: z.boolean(), build: z.record(z.any()), job: z.record(z.any()), note: z.string() },
+      outputSchema: { ok: z.boolean(), build: z.record(z.any()).optional(), job: z.record(z.any()).optional(), note: z.string(), upload_id: z.string().optional(), upload_url: z.string().optional(), expires_in_seconds: z.number().optional(), curl: z.string().optional() },
       annotations: { title: "Flash a ready-made firmware file", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     (a) =>
       guard(async () => {
-        const given = [a.url, a.intel_hex, a.data_base64].filter((v) => v !== undefined).length;
-        if (given !== 1) return err("BAD_REQUEST", "Provide exactly one of url, intel_hex or data_base64.");
+        const given = [a.url, a.intel_hex, a.data_base64, a.upload_id].filter((v) => v !== undefined).length;
+        if (a.upload) {
+          if (given !== 0) return err("BAD_REQUEST", "upload=true cannot be combined with another source.");
+          if (!stageAvailable(env)) return err("NOT_CONFIGURED", "Local-file upload is not enabled on this server (it needs the FIRMWARE_CACHE KV namespace).", { hint: "Use url, intel_hex or data_base64 instead." });
+          const sid = randomToken(16);
+          const exp = Date.now() + STAGE_TTL_S * 1000;
+          const tok = await signToken(env.JOB_SIGNING_KEY, { t: "stage", uid: userId, sid, exp });
+          const link = `${ctx.origin}/api/stage/${tok}`;
+          return ok({
+            upload_id: sid,
+            upload_url: link,
+            expires_in_seconds: STAGE_TTL_S,
+            curl: `curl -sS -T "/path/to/firmware.bin" "${link}"`,
+            note: "Run the curl command on the machine that has the file (replace the path; on Windows PowerShell use curl.exe). Its JSON reply confirms size and sha256. Then call flash_binary again with upload_id (plus board/device options). Max 4 MB. The URL is a one-time credential: do not share or log it.",
+          });
+        }
+        if (given !== 1) return err("BAD_REQUEST", "Provide exactly one of url, intel_hex, data_base64 or upload_id (or upload=true to get an upload command).");
         // 1) device + board first, so nothing is downloaded for no reason
         const snap = await hub().snapshot();
         const sel = selectDevice(snap.devices, Object.fromEntries(snap.agents.map((x) => [x.id, x])), await rid(a.device_id));
@@ -622,6 +639,10 @@ export function buildServer(ctx: McpContext): McpServer {
           const f = await fetchImage(a.url);
           if (!f.ok) return err(f.code, f.message);
           bytes = f.bytes;
+        } else if (a.upload_id !== undefined) {
+          const staged = await stageGet(env, userId, a.upload_id);
+          if (!staged) return err("UPLOAD_NOT_FOUND", "No uploaded file with that upload_id (expired after 10 minutes, or never uploaded).", { hint: "Call flash_binary with upload=true again and re-run the curl command." });
+          bytes = staged;
         } else if (a.intel_hex !== undefined) bytes = new TextEncoder().encode(a.intel_hex);
         else {
           const d = decodeBase64Image(a.data_base64!);
@@ -645,6 +666,7 @@ export function buildServer(ctx: McpContext): McpServer {
         }
         const sha = await sha256Hex(compiled.bytes);
         const r = await flashCompiled({ board: boardId, full_image: a.full_image ?? false, merged, verify: a.verify, boot_log_seconds: a.boot_log_seconds }, compiled, sel.device, { id: "", previous: null, output_changed: false, sha });
+        if (a.upload_id !== undefined && !r.isError) ctx.waitUntil(stageDelete(env, userId, a.upload_id));
         return r;
       }),
   );

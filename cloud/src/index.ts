@@ -4,6 +4,9 @@ import { pairPoll, pairStart } from "./auth/pairing";
 import { handleWebApi, revokeAgent } from "./auth/web";
 import { agentAccountApi } from "./auth/agent-account";
 import { verifyToken } from "./lib/crypto";
+import { MAX_IMAGE_BYTES } from "./compile/binary";
+import { stagePut, stageAvailable } from "./compile/fwcache";
+import { sha256Hex } from "./lib/crypto";
 import { bearer, errorJson, json } from "./lib/http";
 import { pruneRateLimits, rateLimit } from "./lib/ratelimit";
 import { handleMcp } from "./mcp/server";
@@ -122,6 +125,41 @@ export default {
         const cl = request.headers.get("content-length");
         if (cl) h["x-declared-length"] = cl;
         return relayFor(env, t).fetch(`https://relay/upload/${idx}`, { method: "PUT", headers: h, body: request.body });
+      }
+
+      // ---- flash_binary staging: `curl -T firmware.bin <url from the tool>` (the signed URL is the credential)
+      m = /^\/api\/stage\/([A-Za-z0-9_.-]{20,600})$/.exec(path);
+      if (m) {
+        if (request.method !== "PUT" && request.method !== "POST") return errorJson(405, "METHOD_NOT_ALLOWED", "Use PUT (curl -T file URL).");
+        const tok = await verifyToken<{ t: string; uid: string; sid: string; exp: number }>(env.JOB_SIGNING_KEY, m[1]);
+        if (!tok || tok.t !== "stage" || tok.exp < Date.now()) return errorJson(401, "UNAUTHORIZED", "This upload link is invalid or has expired. Call flash_binary with upload=true again.");
+        if (!stageAvailable(env)) return errorJson(501, "NOT_CONFIGURED", "Staging is not enabled on this server.");
+        if (!(await rateLimit(env, `stage:${tok.uid}`, 30, 600))) return errorJson(429, "RATE_LIMITED", "Too many uploads.");
+        const declared = Number(request.headers.get("content-length") ?? 0);
+        if (declared > MAX_IMAGE_BYTES) return errorJson(413, "IMAGE_TOO_LARGE", `The file is larger than ${MAX_IMAGE_BYTES} bytes.`);
+        const reader = request.body?.getReader();
+        if (!reader) return errorJson(400, "EMPTY", "No file in the request body.");
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.length;
+          if (total > MAX_IMAGE_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return errorJson(413, "IMAGE_TOO_LARGE", `The file is larger than ${MAX_IMAGE_BYTES} bytes.`);
+          }
+          chunks.push(value);
+        }
+        if (total === 0) return errorJson(400, "EMPTY", "The uploaded file is empty.");
+        const bytes = new Uint8Array(total);
+        let o = 0;
+        for (const c of chunks) {
+          bytes.set(c, o);
+          o += c.length;
+        }
+        await stagePut(env, tok.uid, tok.sid, bytes);
+        return json({ ok: true, upload_id: tok.sid, size_bytes: total, sha256: await sha256Hex(bytes), next: `Now call flash_binary with upload_id="${tok.sid}" (same board/device options). It expires in 10 minutes.` });
       }
 
       // ------------------------------------------------------------------ OAuth

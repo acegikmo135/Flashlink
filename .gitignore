@@ -15,3 +15,4 @@ desktop/build/
 desktop/dist/
 desktop/build/
 cloud/wrangler.owner.toml
+cloud/wrangler.e2e.toml

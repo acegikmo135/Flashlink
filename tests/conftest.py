@@ -213,7 +213,10 @@ def stack():
         off += n
     (dl / "manifest.json").write_text(json.dumps({"name": "MCUBridge-Setup.exe", "total": len(blob), "sha256": hashlib.sha256(blob).hexdigest(), "parts": parts}))
     logf = open(work / "wrangler.log", "w")
-    proc = subprocess.Popen(["npx", "wrangler", "dev", "--local", "--port", str(PORT), "--persist-to", str(persist), "--env-file", str(dev_vars), "--log-level", "warn"], cwd=cloud, stdout=logf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+    # same config as production plus a local KV namespace, so the firmware cache and flash_binary upload staging are exercised
+    e2e_cfg = cloud / "wrangler.e2e.toml"
+    e2e_cfg.write_text((cloud / "wrangler.toml").read_text() + '\n[[kv_namespaces]]\nbinding = "FIRMWARE_CACHE"\nid = "e2e-local-kv"\n')
+    proc = subprocess.Popen(["npx", "wrangler", "dev", "-c", "wrangler.e2e.toml", "--local", "--port", str(PORT), "--persist-to", str(persist), "--env-file", str(dev_vars), "--log-level", "warn"], cwd=cloud, stdout=logf, stderr=subprocess.STDOUT, env=env, start_new_session=True)
     for _ in range(90):
         try:
             if http("GET", BASE + "/health", timeout=2)[0] == 200:
